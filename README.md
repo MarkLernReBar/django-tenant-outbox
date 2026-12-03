@@ -18,6 +18,13 @@ with transaction.atomic():
     )
 ```
 
+
+## Demo Video
+
+[![Watch django-tenant-outbox demo](assets/demo-poster.png)](assets/demo.mp4)
+
+*[Watch the 18-second demo video (MP4)](assets/demo.mp4)*
+
 ## How it fits together
 
 ```mermaid
