@@ -25,7 +25,7 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, ClassVar, TypeAlias
+from typing import Any, ClassVar, TypeAlias, cast
 from uuid import UUID
 
 from django.db import models
@@ -44,33 +44,45 @@ class WorkLane(models.TextChoices):
     Lanes let operators bound concurrency and priority per traffic class without
     splitting the outbox. They are intentionally generic; a project that needs a
     different vocabulary can subclass or map onto these.
+
+    Each member is wrapped in ``cast`` because Django does not ship ``py.typed``:
+    without it mypy reads ``DEFAULT = "default", "Default"`` as a plain
+    ``tuple[str, str]`` class attribute rather than a ``TextChoices`` member.
+    The cast has no runtime effect -- ``ChoicesMeta`` still sees the tuple and
+    converts it -- and it is harmless once django-stubs is present.
     """
 
-    INTERACTIVE = "interactive", "Interactive"
-    DEFAULT = "default", "Default"
-    HEAVY = "heavy", "Heavy"
-    EMAIL = "email", "Email"
-    CRM = "crm", "CRM"
-    BULK = "bulk", "Bulk"
+    INTERACTIVE = cast("WorkLane", ("interactive", "Interactive"))
+    DEFAULT = cast("WorkLane", ("default", "Default"))
+    HEAVY = cast("WorkLane", ("heavy", "Heavy"))
+    EMAIL = cast("WorkLane", ("email", "Email"))
+    CRM = cast("WorkLane", ("crm", "CRM"))
+    BULK = cast("WorkLane", ("bulk", "Bulk"))
 
 
 class WorkStatus(models.TextChoices):
-    """Lifecycle state of one outbox row."""
+    """Lifecycle state of one outbox row.
 
-    PENDING = "pending", "Pending"
-    RELEASED = "released", "Released"
-    RUNNING = "running", "Running"
-    RETRY_PENDING = "retry_pending", "Retry pending"
-    DONE = "done", "Done"
-    POISONED = "poisoned", "Poisoned"
-    CANCELLED = "cancelled", "Cancelled"
+    Members are ``cast`` for the same reason as :class:`WorkLane`.
+    """
+
+    PENDING = cast("WorkStatus", ("pending", "Pending"))
+    RELEASED = cast("WorkStatus", ("released", "Released"))
+    RUNNING = cast("WorkStatus", ("running", "Running"))
+    RETRY_PENDING = cast("WorkStatus", ("retry_pending", "Retry pending"))
+    DONE = cast("WorkStatus", ("done", "Done"))
+    POISONED = cast("WorkStatus", ("poisoned", "Poisoned"))
+    CANCELLED = cast("WorkStatus", ("cancelled", "Cancelled"))
 
 
 class EffectState(models.TextChoices):
-    """Two-phase state of an effect-once reservation."""
+    """Two-phase state of an effect-once reservation.
 
-    RESERVED = "reserved", "Reserved"
-    CONFIRMED = "confirmed", "Confirmed"
+    Members are ``cast`` for the same reason as :class:`WorkLane`.
+    """
+
+    RESERVED = cast("EffectState", ("reserved", "Reserved"))
+    CONFIRMED = cast("EffectState", ("confirmed", "Confirmed"))
 
 
 #: Statuses from which the bounded sweep is allowed to claim work.

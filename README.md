@@ -18,6 +18,26 @@ with transaction.atomic():
     )
 ```
 
+## How it fits together
+
+```mermaid
+flowchart LR
+    DT["Domain Tx<br/>order write + enqueue_work"] --> OE["OutboxEntry<br/>tenant_id · request_hash · authority_ref"]
+    OE --> PEA{"Pre-Effect Authority<br/>Validator"}
+    PEA -->|"denied, or no validator registered"| FC["Fail closed<br/>provider never called"]
+    PEA -->|"allowed"| ER["EffectReservation<br/>idempotency_key"]
+    ER --> P["Provider<br/>honors idempotency_key"]
+    P -->|"acknowledged"| RC["EffectReceipt<br/>reconcile on crash"]
+    P -.->|"crash before the local commit"| ER
+    RC -->|"confirmed receipt exists"| SUP["Replay suppressed<br/>provider not called again"]
+    RC -->|"row poisoned, effect unproven"| DLQ["reconcile_dead_letters<br/>close, or leave for a human"]
+```
+
+The admission row and the domain write commit or roll back together. The
+reservation is written *before* the provider call, so a crash between the call
+and the local commit is a reconciliation on the next attempt (same idempotency
+key, provider replays its own prior success) rather than a silent duplicate.
+
 ## Why the usual outbox is not enough
 
 A transactional outbox solves the lost-message problem: the intent to act is

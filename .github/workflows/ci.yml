@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: py${{ matrix.python-version }} / django${{ matrix.django-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        django-version: ["4.2.*", "5.2.*", "6.0.*"]
+        exclude:
+          # Django 5.2 and 6.0 require Python 3.12 or newer.
+          - python-version: "3.11"
+            django-version: "5.2.*"
+          - python-version: "3.11"
+            django-version: "6.0.*"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package and dev tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "Django==${{ matrix.django-version }}"
+          python -m pip install -e ".[dev]"
+
+      - name: Show resolved versions
+        run: |
+          python -c "import sys, django; print('python', sys.version.split()[0], '| django', django.get_version())"
+
+      - name: Ruff
+        run: ruff check src tests examples
+
+      - name: Mypy
+        run: mypy src --ignore-missing-imports
+
+      - name: Pytest
+        run: pytest -v
+
+      - name: Migrations are in sync
+        run: python -m django makemigrations --check --dry-run --settings=tests.settings
+        env:
+          PYTHONPATH: src
+
+      - name: End-to-end demo
+        run: PYTHONPATH=src python3 examples/demo.py
+
+      - name: Build a wheel
+        run: python -m pip wheel --no-deps --wheel-dir dist .
