@@ -82,6 +82,9 @@ def validate_mandate(context):
     if mandate.version != context.authority_version:
         raise AuthorityDenied(reason_code="mandate_superseded")
 
+def close_mandate_lineage(context, outcome):
+    Mandate.objects.filter(pk=context.authority_id).update(last_outcome=outcome.value)
+
 register_pre_effect_authority_validator("mandate", validate_mandate)
 register_post_effect_authority_finalizer("mandate", close_mandate_lineage)
 ```
@@ -163,9 +166,12 @@ poisoned for a human. It never invents a completion.
 ## Install
 
 ```sh
-pip install django-tenant-outbox            # core
-pip install "django-tenant-outbox[celery]"  # + celery helper dependency
+pip install "git+https://github.com/MarkLernReBar/django-tenant-outbox.git"
+# with celery helper dependency:
+pip install "django-tenant-outbox[celery] @ git+https://github.com/MarkLernReBar/django-tenant-outbox.git"
 ```
+
+See [docs/architecture.md](docs/architecture.md) for the outbox lifecycle, authority seam, and effect-once state transitions.
 
 Add the app and migrate:
 
