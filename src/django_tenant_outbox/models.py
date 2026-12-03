@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import uuid
 
+import django
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q
@@ -53,6 +54,12 @@ ADMITTED_FIELD_NAMES = frozenset(
         "idempotency_key",
     }
 )
+
+
+def _check_constraint(cond: Q, name: str) -> models.CheckConstraint:
+    if django.VERSION >= (5, 1):
+        return models.CheckConstraint(condition=cond, name=name)
+    return models.CheckConstraint(check=cond, name=name)
 
 
 class ImmutableAdmissionError(ValueError):
@@ -125,24 +132,24 @@ class OutboxEntry(models.Model):
                 fields=["tenant_id", "request_hash"],
                 name="dto_outbox_unique_tenant_request",
             ),
-            models.CheckConstraint(
-                check=Q(attempt_count__gte=0),
+            _check_constraint(
+                Q(attempt_count__gte=0),
                 name="dto_outbox_attempt_nonnegative",
             ),
-            models.CheckConstraint(
-                check=Q(attempt_count__lte=MAX_ATTEMPTS),
+            _check_constraint(
+                Q(attempt_count__lte=MAX_ATTEMPTS),
                 name="dto_outbox_attempt_capped",
             ),
-            models.CheckConstraint(
-                check=~Q(status=WorkStatus.RUNNING) | Q(lease_expires_at__isnull=False),
+            _check_constraint(
+                ~Q(status=WorkStatus.RUNNING) | Q(lease_expires_at__isnull=False),
                 name="dto_outbox_running_has_lease",
             ),
-            models.CheckConstraint(
-                check=Q(lane__in=WorkLane.values),
+            _check_constraint(
+                Q(lane__in=WorkLane.values),
                 name="dto_outbox_lane_valid",
             ),
-            models.CheckConstraint(
-                check=Q(status__in=WorkStatus.values),
+            _check_constraint(
+                Q(status__in=WorkStatus.values),
                 name="dto_outbox_status_valid",
             ),
         ]
@@ -240,8 +247,8 @@ class EffectReservation(models.Model):
                 fields=["tenant_id", "effect_kind", "idempotency_key"],
                 name="dto_reservation_unique_key",
             ),
-            models.CheckConstraint(
-                check=Q(state__in=EffectState.values),
+            _check_constraint(
+                Q(state__in=EffectState.values),
                 name="dto_reservation_state_valid",
             ),
         ]
