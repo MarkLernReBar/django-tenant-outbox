@@ -1,16 +1,104 @@
 # django-tenant-outbox
 
-A multi-tenant transactional outbox for Django that separates three things
-ordinary outboxes tend to tangle together: **admitting** work, **authorizing**
-it at delivery time, and **proving** the external effect happened exactly once.
+**Eliminate double-charges, revoked-mandate sends, and orphaned side effects in multi-tenant Django when workers crash between external API calls and database commits.**
+
+`django-tenant-outbox` separates atomic admission, policy-decoupled pre-effect authority validation, and two-phase effect-once idempotency reservation for Python 3.11+ and Django 4.2 to 6.0 with zero required broker dependencies.
+
+[![CI](https://github.com/MarkLernReBar/django-tenant-outbox/actions/workflows/ci.yml/badge.svg)](https://github.com/MarkLernReBar/django-tenant-outbox/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+![Tests: 53 passed](https://img.shields.io/badge/tests-53%20passed-brightgreen)
+![Dependencies: Django 4.2+](https://img.shields.io/badge/deps-Django%204.2%2B-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
+
+![django-tenant-outbox demo](assets/demo.gif)
+
+[Watch full-resolution MP4](assets/demo.mp4)
+
+## Why standard approaches break
+
+| Failure mode | What naive setups do | What django-tenant-outbox guarantees mechanically |
+| --- | --- | --- |
+| Crash between domain write and queue push | Call `task.delay()` outside the DB transaction. A rollback fires an orphaned side effect, or a crash drops the job permanently. | `enqueue_work` refuses to run outside `transaction.atomic()` (`EnqueueOutsideTransactionError`) and deduplicates on `(tenant_id, request_hash)`, raising `RequestHashCollisionError` on mismatched reuse. |
+| Mandate or approval revoked after enqueue | Check permissions only at enqueue time, or pull domain policy tables into queue infrastructure where checks drift or skip silently. | Runs the registered pre-effect authority validator right before the provider call against a DB-reconstructed `PreEffectAuthorityContext`. Revoked mandates abort via `AuthorityDenied` at 0 external calls, and unregistered kinds fail closed (`MissingAuthorityValidator`). |
+| Worker crashes after API call and before DB commit | Call Stripe or an email API and mark the row `done` afterward. A crash in that window causes the retry to charge or send twice. | Reserves `EffectReservation` with `derive_idempotency_key(outbox_ref)` (`sha256` of `{"outbox_ref": "<uuid>"}`) before calling the provider. A reservation without an `EffectReceipt` is never treated as success. Retry replays the exact key so the provider reconciles its prior execution, and a confirmed receipt suppresses further calls. |
+| Concurrent workers racing on one row | Hold a DB lock across the external HTTP call, stalling connection pools, or race unchecked and overwrite prior receipts. | Never locks the database across the provider call. Enforces `(tenant_id, effect_kind, idempotency_key)` uniqueness and conditional receipt writes. Conflicting receipts raise `ReceiptReconciliationConflict` without overwriting evidence. |
+| Noisy tenant starvation and blind DLQ replays | Drain the oldest rows globally and blindly replay poisoned rows. One tenant's spike starves every other tenant, and DLQ retries duplicate completed work. | `sweep_tenants` drains round-robin with bounded per-tenant batches. `reconcile_dead_letters` closes a poisoned row only when a confirmed `EffectReceipt` proves the effect landed, leaving unproven rows for a human. |
+
+## Verify in 30 seconds
+
+Run the offline demo and test suite with zero external broker, zero API keys, and a throwaway SQLite database created by the script:
+
+```bash
+git clone https://github.com/MarkLernReBar/django-tenant-outbox.git
+cd django-tenant-outbox
+python3 -m pip install -e ".[dev]"
+
+# End-to-end proof: real Django migrations, revoked-mandate abort at 0 calls,
+# and simulated mid-crash retry reconciliation with 1 provider execution
+PYTHONPATH=src python3 examples/demo.py
+
+# Full test, lint, type-check, and migration-sync gates
+pytest -q
+ruff check src tests examples
+mypy src --ignore-missing-imports
+PYTHONPATH=src python3 -m django makemigrations --check --dry-run --settings=tests.settings
+```
+
+Captured output from `PYTHONPATH=src python3 examples/demo.py`:
+
+```text
+--- Scenario 1: pre-effect authority denial ---
+admitted outbox entry 1c5624b9-4621-4fe4-a2f3-3d593802a8c8 (pending)
+delivery refused before the provider: reason_code='mandate_revoked'
+provider calls: 0   provider executions: 0   finalizer: denied
+PASS: authority was checked before any external side effect
+
+--- Scenario 2: effect-once retry reconciliation ---
+admitted outbox entry 978cf656-b12e-49de-ad7f-1c7286ea2975
+derived idempotency_key 967488bce97a69d1917fd71472b957d4122e3fa73010430c2dcadbb2e4101b29
+attempt 1: provider executed effect 'effect-1'
+attempt 1: simulated crash before committing the local receipt
+local state: reservation present, receipt absent (not success)
+attempt 2: provider replayed 'effect-1' under the same key
+attempt 2: committed receipt for reservation b6626e05-38a8-4203-adcc-08da2b45f70c
+provider calls: 2   provider executions: 1
+PASS: retry reconciled without double-executing
+attempt 3: local receipt replayed, provider not called
+PASS: a confirmed receipt suppresses further calls
+
+outbox entries stored: 2
+effect receipts stored: 1
+DEMO OK
+```
+
+## Architecture
+
+Admission commits with your domain write, authority runs before any network call, and effect reservation precedes the provider call so a crash between the provider response and local commit reconciles cleanly on retry.
+
+```mermaid
+flowchart LR
+    DT["Domain Tx<br/>order write + enqueue_work"] --> OE["OutboxEntry<br/>tenant_id, request_hash, authority_ref"]
+    OE --> PEA{"Pre-Effect Authority<br/>Validator"}
+    PEA -->|"denied, or no validator registered"| FC["Fail closed<br/>provider never called"]
+    PEA -->|"allowed"| ER["EffectReservation<br/>sha256(outbox_ref) key"]
+    ER --> P["Provider<br/>honors idempotency_key"]
+    P -->|"acknowledged"| RC["EffectReceipt<br/>reconcile on crash"]
+    P -.->|"crash before local commit"| ER
+    RC -->|"confirmed receipt exists"| SUP["Replay suppressed<br/>provider not called again"]
+    RC -->|"row poisoned, effect unproven"| DLQ["reconcile_dead_letters<br/>close if proven, else human review"]
+```
+
+### 1. Atomic admission scoped from the first write
+
+`enqueue_work` requires an active `transaction.atomic()` block and writes the `OutboxEntry` on the same connection as your domain change so rollbacks leave zero orphan rows. Admission is idempotent on `(tenant_id, request_hash)`, returning the existing row for identical retries and raising `RequestHashCollisionError` when a different intention reuses an active hash. Tenancy is an opaque `tenant_id` string with no foreign key to application models.
 
 ```python
 from django.db import transaction
 from django_tenant_outbox import canonical_request_hash, enqueue_work
 
 with transaction.atomic():
-    order = Order.objects.create(...)          # your domain write
-    enqueue_work(                              # commits atomically with it
+    order = Order.objects.create(...)  # your domain write
+    enqueue_work(                      # commits or rolls back with the domain write
         tenant_id=order.tenant_id,
         task_name="orders.charge",
         request_hash=canonical_request_hash({"order": str(order.id)}),
@@ -18,81 +106,9 @@ with transaction.atomic():
     )
 ```
 
+### 2. Policy-decoupled pre-effect authority
 
-## Demo Video
-
-[![Watch django-tenant-outbox demo](assets/demo-poster.png)](assets/demo.mp4)
-
-*[Watch the 16-second mechanics-to-value demo (MP4)](assets/demo.mp4)*
-
-## How it fits together
-
-```mermaid
-flowchart LR
-    DT["Domain Tx<br/>order write + enqueue_work"] --> OE["OutboxEntry<br/>tenant_id · request_hash · authority_ref"]
-    OE --> PEA{"Pre-Effect Authority<br/>Validator"}
-    PEA -->|"denied, or no validator registered"| FC["Fail closed<br/>provider never called"]
-    PEA -->|"allowed"| ER["EffectReservation<br/>idempotency_key"]
-    ER --> P["Provider<br/>honors idempotency_key"]
-    P -->|"acknowledged"| RC["EffectReceipt<br/>reconcile on crash"]
-    P -.->|"crash before the local commit"| ER
-    RC -->|"confirmed receipt exists"| SUP["Replay suppressed<br/>provider not called again"]
-    RC -->|"row poisoned, effect unproven"| DLQ["reconcile_dead_letters<br/>close, or leave for a human"]
-```
-
-The admission row and the domain write commit or roll back together. The
-reservation is written *before* the provider call, so a crash between the call
-and the local commit is a reconciliation on the next attempt (same idempotency
-key, provider replays its own prior success) rather than a silent duplicate.
-
-## Why the usual outbox is not enough
-
-A transactional outbox solves the lost-message problem: the intent to act is
-written in the same transaction as the domain change, so the two cannot
-disagree. That is necessary, but on its own it leaves two ways to get burned.
-
-**Duplicate external effects.** The worker succeeds at the third party, then
-dies before marking the row done, or the acknowledgement is lost. The next
-attempt replays the work and the customer is charged twice, emailed twice, or
-enrolled twice. "At least once delivery" is easy; the interesting problem is
-proving that the *effect* landed once. A row status of `done` is not proof --
-it is a local guess about a remote fact.
-
-**Policy bleeding into infrastructure.** Real systems rarely admit work without
-checking something first: an approval is still valid, a mandate has not been
-revoked, a budget reservation is intact. The tempting shortcut is to store
-whatever the row needs and let the infrastructure re-evaluate it -- which drags
-domain models, tenancy plumbing, and policy tables into the queue library. The
-library stops being reusable, and the check drifts away from the policy owner.
-The worse failure is silent: a generic worker cannot tell "I may not act" from
-"I did not check", so it acts.
-
-There is also a quieter multi-tenant failure. A single sweep that takes the
-oldest rows globally will let one noisy tenant consume the whole batch, and a
-sweep that is not consistently scoped by tenant is one missing filter away from
-processing someone else's work.
-
-`django-tenant-outbox` is three small, composable answers to those three
-problems.
-
-## 1. Atomic admission, scoped from the first write
-
-`enqueue_work` refuses to run outside the caller's `transaction.atomic()`. The
-outbox row is written on the same connection and in the same transaction as the
-domain change, so a rollback takes the row with it. Admission is idempotent on
-`(tenant_id, request_hash)`: replaying the same request returns the existing row,
-and a *different* request under a hash already in use raises instead of silently
-aliasing two intentions.
-
-Tenancy is an opaque `tenant_id` string (a UUID, a slug, a legacy account key --
-the package does not care). There is no foreign key onto an application model,
-which is what keeps the package installable in a project it has never met.
-
-## 2. Policy-decoupled pre-effect authority
-
-The outbox stores an opaque `BoundEffectAuthority` payload on the row. It never
-interprets it. A policy owner registers a validator for that authority `kind`
-once, at startup:
+The outbox stores an opaque `BoundEffectAuthority` payload without importing your policy models. Each policy owner registers a pre-effect validator and post-effect finalizer once per authority `kind` at startup:
 
 ```python
 from django_tenant_outbox import (
@@ -116,33 +132,18 @@ register_pre_effect_authority_validator("mandate", validate_mandate)
 register_post_effect_authority_finalizer("mandate", close_mandate_lineage)
 ```
 
-The validator runs *before* the provider call, against a
-`PreEffectAuthorityContext` reconstructed from the admitted row -- tenant, acting
-subject, authority id and version, bound action, request hash -- not from
-arguments a caller could forge. A validator that raises
-`AuthorityDenied` means the provider is never called. A tagged row whose kind has
-no registered validator **fails closed**: the library refuses to act rather than
-assuming the absence of a check is permission.
+The validator receives a `PreEffectAuthorityContext` reconstructed from the admitted row (tenant, subject, authority ID and version, bound action, request hash) before any provider call runs. Raising `AuthorityDenied` aborts delivery at zero external calls, and an authority-tagged row whose `kind` has no registered validator fails closed with `MissingAuthorityValidator`.
 
-The infrastructure imports none of the policy models; the policy package imports
-the library. That direction is the whole point.
+### 3. Two-phase effect-once idempotency
 
-## 3. Two-phase effect-once
+External effects record in two separate tables so a local `done` flag never substitutes for remote proof:
 
-An effect is recorded in two steps:
-
-| Step | Model | Meaning |
+| Phase | Model | Meaning |
 | --- | --- | --- |
-| Reserve | `EffectReservation` | "I am about to call the provider with this key." |
-| Confirm | `EffectReceipt` | "The provider acknowledged it." |
+| Reserve | `EffectReservation` | Written before calling the provider with `idempotency_key` |
+| Confirm | `EffectReceipt` | Written after the provider acknowledges the effect |
 
-The idempotency key is derived solely from the outbox reference:
-
-```python
-derive_idempotency_key(outbox_ref)   # sha256 of {"outbox_ref": "<uuid>"}
-```
-
-so every retry of the same intent offers the provider the *same* key.
+`derive_idempotency_key(outbox_ref)` hashes `{"outbox_ref": "<uuid>"}` with SHA-256 so every retry of the same outbox entry sends the identical key to the provider:
 
 ```python
 from django_tenant_outbox import deliver_effect_once
@@ -151,56 +152,43 @@ receipt = deliver_effect_once(
     tenant_id=tenant_id,
     effect_kind="payments.charge",
     outbox_ref=entry.id,
-    provider=charge_card,          # must honor idempotency_key
+    provider=charge_card,  # must honor idempotency_key
 )
 ```
 
-`deliver_effect_once` is safe to call repeatedly:
+Calling `deliver_effect_once` repeatedly has three deterministic outcomes:
 
-* If a confirmed receipt already exists, the provider is **not** called again.
-* If a reservation exists with *no* receipt, the provider is called again with
-  the identical key. That is not a bug to hide: it is a worker that crashed
-  between the provider call and the local commit. The provider reconciles its
-  own prior success and returns the same receipt, which is then committed.
-* If the provider returns a receipt that conflicts with one already stored,
-  `ReceiptReconciliationConflict` is raised. Evidence is never overwritten.
+- **Confirmed receipt exists.** Returns the stored receipt immediately and never calls the provider again.
+- **Reservation exists without a receipt.** Calls the provider again with the identical idempotency key so the provider replays its prior result, then commits the receipt locally.
+- **Conflicting receipt returned.** Raises `ReceiptReconciliationConflict` and refuses to overwrite stored evidence.
 
-The database is never locked across the provider call. Concurrency is handled by
-the `(tenant_id, effect_kind, idempotency_key)` uniqueness constraint and a
-conditional write, so two workers can race without either stalling on a lock.
+Concurrency relies on the `(tenant_id, effect_kind, idempotency_key)` uniqueness constraint and conditional writes rather than holding a database lock across external network I/O.
 
-## 4. Bounded, tenant-fair sweep and DLQ reconciliation
+### 4. Bounded tenant-fair sweep and DLQ reconciliation
 
 ```python
-from django_tenant_outbox import sweep_tenants, recover_expired_leases
+from django_tenant_outbox import recover_expired_leases, sweep_tenants
 
-recover_expired_leases(tenant_id=tenant_id)     # re-arm or poison abandoned rows
+recover_expired_leases(tenant_id=tenant_id)  # re-arm or poison abandoned leases
 report = sweep_tenants(tenant_ids=active_tenants, max_total=500, per_tenant_batch=20)
-report.claimed          # total claimed
-report.per_tenant       # {"acme": 20, "globex": 12, ...}
-report.exhausted        # True when no tenant had due work left
+report.claimed     # total claimed across tenants
+report.per_tenant  # {"acme": 20, "globex": 12, ...}
+report.exhausted   # True when no tenant had due work left
 ```
 
-`sweep_tenants` drains round-robin, one bounded batch per tenant per round. A
-tenant with a large backlog cannot take a second turn before every other tenant
-has had its first, so a flood in one tenant does not starve the rest.
+`sweep_tenants` drains round-robin with one bounded batch per tenant per round so a backlog in one tenant cannot starve the others. `reconcile_dead_letters` closes a poisoned row as done only when a confirmed `EffectReceipt` keyed by that row's reference exists, and leaves every unproven row poisoned for manual review.
 
-`reconcile_dead_letters` closes the loop on the DLQ: a poisoned row whose
-external effect is provably complete -- a confirmed receipt keyed by the row's
-own reference -- is closed as done rather than replayed. Everything else stays
-poisoned for a human. It never invents a completion.
+## Install and Django setup
 
-## Install
+Requires Python 3.11+ and Django 4.2+ (tested in CI on Python 3.11 to 3.14 and Django 4.2, 5.2, and 6.0). Celery is optional and the package ships no task decorators so broker wiring stays in application code.
 
-```sh
+```bash
 pip install "git+https://github.com/MarkLernReBar/django-tenant-outbox.git"
-# with celery helper dependency:
+# optional celery extra:
 pip install "django-tenant-outbox[celery] @ git+https://github.com/MarkLernReBar/django-tenant-outbox.git"
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the outbox lifecycle, authority seam, and effect-once state transitions.
-
-Add the app and migrate:
+Add the app to `INSTALLED_APPS` and run migrations:
 
 ```python
 INSTALLED_APPS = [
@@ -209,37 +197,51 @@ INSTALLED_APPS = [
 ]
 ```
 
-```sh
+```bash
 python manage.py migrate django_tenant_outbox
 ```
 
-Requires Python 3.11+, Django 4.2+. Celery is optional; the package ships no
-task decorators, because wiring a broker is an application decision.
+See [docs/architecture.md](docs/architecture.md) for the outbox lifecycle, authority seam, and effect-once state transitions, and [SECURITY.md](SECURITY.md) for the security policy.
 
-## Scope: what this package deliberately does not do
+## Explicit non-goals
 
-* **It does not perform provider calls for you.** You supply a callable that
-  honors an idempotency key. If your provider cannot, this package cannot make
-  it exactly-once, and it will not pretend otherwise.
-* **It does not choose your lane vocabulary or scheduler.** Lanes are generic
-  routing classes; running the sweep is your scheduler's job.
-* **It does not own your authority tables.** It runs the validator you register
-  and passes it a reconstructed context.
+- **Does not call providers for you.** You supply a callable that honors an idempotency key. If a provider does not support idempotency keys, no outbox can make it exactly-once.
+- **Does not dictate lanes or schedulers.** Lanes are generic routing labels, and invoking the sweep remains your scheduler's job.
+- **Does not own your policy tables.** The package calls the validator you register with a reconstructed `PreEffectAuthorityContext`.
 
 ## Layout
 
-```
+```text
 src/django_tenant_outbox/
-  contracts.py    # hashing, lanes/statuses, BoundEffectAuthority, context types
+  contracts.py    # canonical hashing, lanes, statuses, BoundEffectAuthority, context types
   models.py       # OutboxEntry, EffectReservation, EffectReceipt
-  enqueue.py      # atomic admission
-  authority.py    # pre-effect validator / post-effect finalizer registry
-  effect_once.py  # two-phase reserve -> provider -> receipt
-  sweep.py        # bounded claim, fair drain, lease recovery, DLQ reconciler
-examples/demo.py  # runnable end-to-end demonstration
+  enqueue.py      # atomic admission inside transaction.atomic()
+  authority.py    # fail-closed pre-effect validator and post-effect finalizer registry
+  effect_once.py  # two-phase reserve, provider call, and receipt reconciliation
+  sweep.py        # bounded claim, tenant-fair drain, lease recovery, DLQ reconciler
+examples/demo.py  # runnable offline demonstration on temporary SQLite
 docs/architecture.md
+SECURITY.md
 ```
+
+<!-- PORTFOLIO_STACK_START -->
+## Part of the Proof-Carrying Agents stack
+
+This repository belongs to **Layer 2. Zero-secret security, streams, and verified actions** in Mark Lerner's open-source [Proof-Carrying Agents portfolio](https://github.com/MarkLernReBar). Every repository replaces prompt guesswork with a mechanical check you can verify offline.
+
+| Repository | Mechanical guarantee |
+| --- | --- |
+| [mcp-grant-proxy](https://github.com/MarkLernReBar/mcp-grant-proxy) | Zero-secret multi-tenant stdio MCP proxy with single-use HMAC grants |
+| [tool-refusal-boundary](https://github.com/MarkLernReBar/tool-refusal-boundary) | Zero-echo structural tool validation refusals and Unicode 15.1 secret admission |
+| [agui-replay-ledger](https://github.com/MarkLernReBar/agui-replay-ledger) | HMAC-signed resume cursors and hash-chained SQLite AG-UI stream ledger |
+| **django-tenant-outbox** (this repo) | Multi-tenant Django outbox with pre-effect authority and two-phase idempotency |
+| [verified-agent-actions](https://github.com/MarkLernReBar/verified-agent-actions) | SHA-256 pinned approved copy and closed-loop destination readback verification |
+| [slack-agent-surface](https://github.com/MarkLernReBar/slack-agent-surface) | Zero-dep TypeScript Slack Block Kit validator, double-tap firewall, and session streaming |
+| [scene-cue-video](https://github.com/MarkLernReBar/scene-cue-video) | Contract-bound narrated video scene prop resolver and TTS cue alignment |
+
+Explore all 6 layers and the complete architecture map on the [MarkLernReBar profile](https://github.com/MarkLernReBar).
+<!-- PORTFOLIO_STACK_END -->
 
 ## License
 
-MIT (c) 2026 Mark Lerner.
+MIT. See [LICENSE](LICENSE).
