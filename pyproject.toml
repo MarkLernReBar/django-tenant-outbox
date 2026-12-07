@@ -48,8 +48,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/marklerner/django-tenant-outbox"
-Source = "https://github.com/marklerner/django-tenant-outbox"
+Homepage = "https://github.com/MarkLernReBar/django-tenant-outbox"
+Source = "https://github.com/MarkLernReBar/django-tenant-outbox"
 
 [tool.setuptools.packages.find]
 where = ["src"]
