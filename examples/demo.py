@@ -260,6 +260,117 @@ def main() -> int:
         print("attempt 3: local receipt replayed, provider not called")
         print("PASS: a confirmed receipt suppresses further calls")
 
+        # ================================================================ #
+        # Scenario 3: periodic cadence collapse and sharded fan-out
+        # ================================================================ #
+        print("\n--- Scenario 3: periodic cadence collapse and sharded fan-out ---")
+        from datetime import UTC, datetime, timedelta
+
+        from django_tenant_outbox import (
+            DualHorizonPolicy,
+            DueRowAdmission,
+            FenceProbeResult,
+            PeriodicCadence,
+            RunRecord,
+            WorkLane,
+            admit_due_rows_for_tenant,
+            reap_stale_runs_for_tenant,
+            tenant_shard_index,
+        )
+
+        daily_cadence = PeriodicCadence.daily_at_hour(6)
+        tick_a = datetime(2026, 6, 15, 6, 10, tzinfo=UTC)
+        tick_b = datetime(2026, 6, 15, 11, 45, tzinfo=UTC)
+        hash_a = daily_cadence.build_request_hash(
+            family="billing.daily", tenant_id=tenant_id, at=tick_a
+        )
+        hash_b = daily_cadence.build_request_hash(
+            family="billing.daily", tenant_id=tenant_id, at=tick_b
+        )
+        assert hash_a == hash_b, "duplicate daily ticks must collapse to one request hash"
+
+        shard = tenant_shard_index(tenant_id, shard_count=8)
+        published_envelopes: list[str] = []
+        fanout_result = admit_due_rows_for_tenant(
+            tenant_id=tenant_id,
+            due_rows=lambda _tid, _using: [
+                DueRowAdmission(
+                    task_name="billing.daily",
+                    lane=WorkLane.DEFAULT,
+                    payload={"mode": "summary"},
+                    available_at=tick_a,
+                    request_hash=hash_a,
+                ),
+                DueRowAdmission(
+                    task_name="billing.daily",
+                    lane=WorkLane.DEFAULT,
+                    payload={"mode": "summary"},
+                    available_at=tick_b,
+                    request_hash=hash_b,
+                ),
+            ],
+            ready_publisher=lambda env, db_reference=None: published_envelopes.append(
+                f"{env.tenant_id}:{env.lane.value}"
+            ),
+            clock=lambda: tick_b,
+        )
+        assert fanout_result.admitted == 1
+        assert fanout_result.duplicate == 1
+        assert fanout_result.immediate_published == 1
+        print(
+            f"shard={shard}/8   admitted={fanout_result.admitted}   "
+            f"duplicate={fanout_result.duplicate}   envelopes={len(published_envelopes)}"
+        )
+        print("PASS: duplicate ticks collapsed and fanned in to 1 ready envelope")
+
+        # ================================================================ #
+        # Scenario 4: dual-horizon run reaper refuses blind RLS fences
+        # ================================================================ #
+        print("\n--- Scenario 4: dual-horizon run reaper with RLS fence verification ---")
+        now_reap = datetime(2026, 6, 16, 12, 0, tzinfo=UTC)
+        stale_run = RunRecord(
+            run_id=str(uuid.uuid4()),
+            tenant_id=tenant_id,
+            run_key="billing.sync",
+            created_at=now_reap - timedelta(hours=18),
+            lease_expires_at=now_reap - timedelta(hours=17),
+        )
+
+        class _DemoStore:
+            def __init__(self) -> None:
+                self.reaped: list[str] = []
+
+            def list_running_runs(self, *, tenant_id: str, using: str, limit: int):
+                return [stale_run]
+
+            def terminalize_run(self, *, run: RunRecord, reason: str, now: datetime, using: str):
+                self.reaped.append(run.run_id)
+                return 1
+
+        store = _DemoStore()
+        refused = reap_stale_runs_for_tenant(
+            tenant_id=tenant_id,
+            run_store=store,
+            policy=DualHorizonPolicy(),
+            apply=True,
+            fence_probe=lambda **_: FenceProbeResult(bound_tenant_id=None, rls_active=True),
+            now=now_reap,
+        )
+        assert refused.tenant_bound is False and refused.reaped == 0
+        print(f"blind RLS fence refused pass: reaped={refused.reaped}")
+
+        verified = reap_stale_runs_for_tenant(
+            tenant_id=tenant_id,
+            run_store=store,
+            policy=DualHorizonPolicy(),
+            apply=True,
+            fence_probe=lambda **_: FenceProbeResult(bound_tenant_id=tenant_id, rls_active=True),
+            now=now_reap,
+        )
+        assert verified.tenant_bound is True and verified.reaped == 1
+        print(f"verified RLS fence reaped stale run: reaped={verified.reaped}")
+        print("PASS: dual-horizon reaper enforces fail-closed RLS fence")
+
         # ---------------------------------------------------------------- #
         print("\n" + "=" * 72)
         print(f"outbox entries stored: {OutboxEntry.objects.count()}")

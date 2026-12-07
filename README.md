@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/MarkLernReBar/django-tenant-outbox/actions/workflows/ci.yml/badge.svg)](https://github.com/MarkLernReBar/django-tenant-outbox/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
-![Tests: 53 passed](https://img.shields.io/badge/tests-53%20passed-brightgreen)
+![Tests: 77 passed](https://img.shields.io/badge/tests-77%20passed-brightgreen)
 ![Dependencies: Django 4.2+](https://img.shields.io/badge/deps-Django%204.2%2B-blue)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
@@ -22,7 +22,9 @@
 | Mandate or approval revoked after enqueue | Check permissions only at enqueue time, or pull domain policy tables into queue infrastructure where checks drift or skip silently. | Runs the registered pre-effect authority validator right before the provider call against a DB-reconstructed `PreEffectAuthorityContext`. Revoked mandates abort via `AuthorityDenied` at 0 external calls, and unregistered kinds fail closed (`MissingAuthorityValidator`). |
 | Worker crashes after API call and before DB commit | Call Stripe or an email API and mark the row `done` afterward. A crash in that window causes the retry to charge or send twice. | Reserves `EffectReservation` with `derive_idempotency_key(outbox_ref)` (`sha256` of `{"outbox_ref": "<uuid>"}`) before calling the provider. A reservation without an `EffectReceipt` is never treated as success. Retry replays the exact key so the provider reconciles its prior execution, and a confirmed receipt suppresses further calls. |
 | Concurrent workers racing on one row | Hold a DB lock across the external HTTP call, stalling connection pools, or race unchecked and overwrite prior receipts. | Never locks the database across the provider call. Enforces `(tenant_id, effect_kind, idempotency_key)` uniqueness and conditional receipt writes. Conflicting receipts raise `ReceiptReconciliationConflict` without overwriting evidence. |
-| Noisy tenant starvation and blind DLQ replays | Drain the oldest rows globally and blindly replay poisoned rows. One tenant's spike starves every other tenant, and DLQ retries duplicate completed work. | `sweep_tenants` drains round-robin with bounded per-tenant batches. `reconcile_dead_letters` closes a poisoned row only when a confirmed `EffectReceipt` proves the effect landed, leaving unproven rows for a human. |
+| Noisy tenant starvation and blind DLQ replays | Drain the oldest rows globally and blindly replay poisoned rows. One tenant's spike starves every other tenant, and DLQ retries duplicate completed work. | `sweep_tenants` drains round-robin with bounded per-tenant batches. `reconcile_dead_letters` closes poisoned rows only when a confirmed `EffectReceipt` exists, and `reconcile_dlq` reconciles raw broker DLQ messages by separating expired-lease recovery from live-lease fenced rearm. |
+| Duplicate schedule ticks and silent RLS empty reads | Hand-roll cron hashes per job and proceed when a connection carries the wrong tenant scope. Duplicate ticks collide or double-enqueue, and blind RLS queries look like zero rows. | `PeriodicCadence` crosses `HashPeriod` and `DueWindow` (`fixed_bucket`, `hourly_from_offset`, `daily_at_hour`, `weekly_at`) to collapse duplicate ticks onto deterministic request hashes. `admit_due_rows_for_tenant` shards deterministically, locks via 64-bit advisory keys, and raises `TenantScopeConflict` on scope mismatch. |
+| Abandoned runs wedging capacity or killed mid-flight | Count stale runs against concurrency forever, or reap runs aggressively while queued outbox rows are still live. | `DualHorizonPolicy` separates reversible capacity expiry from irreversible reap horizons, and `reap_stale_runs_for_tenant` holds back runs owning live outbox work behind a self-verifying RLS fence (`verify_rls_fence`). |
 
 ## Verify in 30 seconds
 
@@ -178,6 +180,15 @@ report.exhausted   # True when no tenant had due work left
 
 `sweep_tenants` drains round-robin with one bounded batch per tenant per round so a backlog in one tenant cannot starve the others. `reconcile_dead_letters` closes a poisoned row as done only when a confirmed `EffectReceipt` keyed by that row's reference exists, and leaves every unproven row poisoned for manual review.
 
+### 5. Raw broker DLQ reconciliation, schedule cadence algebra, sharded fan-out, and run reaping
+
+Four port-injected modules extend the core outbox without adding broker or policy dependencies:
+
+- `dlq_reconciler.py` reads raw broker DLQ messages through a `BrokerQueueClient` protocol. Expired `RUNNING` leases recover through `recover_expired_running_row`, live in-task retries use `fenced_live_lease_rearm` (raising `OutboxFenceLostError` after expiry), and unresolvable queues skip with `DLQ_NOT_PROVISIONED` and one `WARNING` per physical queue name per process.
+- `periodic_cadence.py` crosses `HashPeriod` (`BUCKET`, `HOUR`, `DAY`, `WEEK`) with `DueWindow` (`ALWAYS`, `OFFSET_THRESHOLD`). `fixed_bucket` enforces `86400 % bucket_seconds == 0`, while `hourly_from_offset`, `daily_at_hour`, and `weekly_at` collapse duplicate ticks onto deterministic SHA-256 request hashes.
+- `fanout.py` partitions tenants deterministically with SHA-256 (`tenant_shard_index`), serializes per-tenant admission with signed 64-bit advisory lock keys (`derive_advisory_lock_key`), raises `TenantScopeConflict` on mismatched RLS scopes instead of reading zero rows, and fans in post-commit wakeups per lane.
+- `run_reaper.py` separates reversible capacity lease expiry from irreversible reap horizons (`DualHorizonPolicy`), holds back any run owning non-terminal outbox rows (`PENDING`, `RELEASED`, `RUNNING`, `RETRY_PENDING`), and refuses the pass whenever `verify_rls_fence` detects an unbound PostgreSQL RLS fence.
+
 ## Install and Django setup
 
 Requires Python 3.11+ and Django 4.2+ (tested in CI on Python 3.11 to 3.14 and Django 4.2, 5.2, and 6.0). Celery is optional and the package ships no task decorators so broker wiring stays in application code.
@@ -213,13 +224,17 @@ See [docs/architecture.md](docs/architecture.md) for the outbox lifecycle, autho
 
 ```text
 src/django_tenant_outbox/
-  contracts.py    # canonical hashing, lanes, statuses, BoundEffectAuthority, context types
-  models.py       # OutboxEntry, EffectReservation, EffectReceipt
-  enqueue.py      # atomic admission inside transaction.atomic()
-  authority.py    # fail-closed pre-effect validator and post-effect finalizer registry
-  effect_once.py  # two-phase reserve, provider call, and receipt reconciliation
-  sweep.py        # bounded claim, tenant-fair drain, lease recovery, DLQ reconciler
-examples/demo.py  # runnable offline demonstration on temporary SQLite
+  contracts.py         # canonical hashing, lanes, statuses, BoundEffectAuthority, context types
+  models.py            # OutboxEntry, EffectReservation, EffectReceipt
+  enqueue.py           # atomic admission inside transaction.atomic()
+  authority.py         # fail-closed pre-effect validator and post-effect finalizer registry
+  effect_once.py       # two-phase reserve, provider call, and receipt reconciliation
+  sweep.py             # bounded claim, tenant-fair drain, lease recovery, receipt DLQ reconciler
+  dlq_reconciler.py    # raw broker DLQ reconciler, expired vs live-lease rearm, warning dedup
+  periodic_cadence.py  # HashPeriod x DueWindow schedule algebra and request-hash collapse
+  fanout.py            # SHA-256 tenant sharding, advisory lock keys, TenantScopeConflict guard
+  run_reaper.py        # dual-horizon lease reaper, outbox pin fence, self-verifying RLS check
+examples/demo.py       # runnable offline demonstration on temporary SQLite
 docs/architecture.md
 SECURITY.md
 ```
